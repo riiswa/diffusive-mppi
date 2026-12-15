@@ -9,7 +9,7 @@ Usage:
     python mjp_mppi.py --env arm_push_easy --method lf_dni
 """
 
-import os, sys, json, argparse
+import os, sys, json, argparse, time
 
 os.environ['MUJOCO_GL'] = 'egl'
 
@@ -19,7 +19,6 @@ from jax import vmap, random
 import numpy as np
 import mujoco
 import mediapy
-from tqdm import tqdm
 from mujoco_playground import registry
 
 # ── GCRL envs ─────────────────────────────────────────────────────────────────
@@ -190,97 +189,66 @@ COSTS = {
 }
 
 
-# ── progress bar ──────────────────────────────────────────────────────────────
-def make_pbar(total, desc, n_total):
-    """n_total = N_METHODS * N_SEEDS — callbacks per step."""
-    pbar, call_count = {}, [0]
-    n_update  = max(1, total // 100)
-    remainder = total % n_update
-
-    def _init(_):
-        call_count[0] = 0
-        pbar[0] = tqdm(total=total, desc=desc, ncols=90)
-
-    def _update(args):
-        c = float(args[0])
-        call_count[0] += 1
-        if call_count[0] % n_total != 0:
-            return
-        step = call_count[0] // n_total - 1
-        if step % n_update == 0 and step != total - (remainder or n_update):
-            pbar[0].update(n_update)
-        if step == total - 1:
-            pbar[0].update(remainder or n_update)
-            pbar[0].close()
-        pbar[0].set_postfix(cost=f'{c:.2f}')
-
-    return _init, _update
-
-
 # ── MPPI ──────────────────────────────────────────────────────────────────────
 def make_run(env, cost_fn, T, n_methods):
     nq, nv, na = env.mjx_model.nq, env.mjx_model.nv, env.action_size
     log_K      = jnp.log(float(K))
     N_TOTAL    = n_methods * N_SEEDS
 
-    init_cb, update_cb = make_pbar(T, 'MPPI', N_TOTAL)
-    jax.debug.callback(init_cb, 0.)
-
-    def episode(key, sigma_0, beta):
+    def init_one(key):
         key, kr = random.split(key)
         state   = env.reset(kr)
-        U       = jnp.zeros((N, na))
-        nu      = jnp.array(0.)
+        return (state, jnp.zeros((N, na)), jnp.array(0.), key)
 
-        def mpc_step(carry, _):
-            state, U, nu, key = carry
-            key, keps, kdn = random.split(key, 3)
+    def make_chunk(steps):
+        def chunk_one(carry, sigma_0, beta):
+            def mpc_step(carry, _):
+                state, U, nu, key = carry
+                key, keps, kdn = random.split(key, 3)
 
-            # sigma_0=0 → no state noise (vanilla / lf_mppi)
-            sigma = sigma_0 * jnp.exp(nu)
+                # sigma_0=0 → no state noise (vanilla / lf_mppi)
+                sigma = sigma_0 * jnp.exp(nu)
 
-            # beta=0 → white noise; beta>0 → colored noise (LF variants)
-            # lax.cond avoids executing the FFT when beta=0
-            eps = jax.lax.cond(
-                beta > 0.,
-                lambda: colored_noise_batch(keps, K, N, na, beta) * SIGMA_U,
-                lambda: random.normal(keps, (K, N, na)) * SIGMA_U,
-            )                                                   # (K, N, na)
+                # beta=0 → white noise; beta>0 → colored noise (LF variants)
+                # lax.cond avoids executing the FFT when beta=0
+                eps = jax.lax.cond(
+                    beta > 0.,
+                    lambda: colored_noise_batch(keps, K, N, na, beta) * SIGMA_U,
+                    lambda: random.normal(keps, (K, N, na)) * SIGMA_U,
+                )                                                   # (K, N, na)
 
-            dn = random.normal(kdn, (K, N, nq + nv)) * sigma   # (K, N, nq+nv)
+                dn = random.normal(kdn, (K, N, nq + nv)) * sigma   # (K, N, nq+nv)
 
-            def rollout(eps_k, dn_k):
-                def step(s, inp):
-                    u_nom, e, d = inp
-                    u = jnp.clip(u_nom + e, -1., 1.)
-                    s = s.replace(data=s.data.replace(
-                        qvel=s.data.qvel + d[nq:],
-                    ))
-                    s = env.step(s, u)
-                    return s, cost_fn(s)
-                _, costs = jax.lax.scan(step, state, (U, eps_k, dn_k))
-                return costs.sum()
+                def rollout(eps_k, dn_k):
+                    def step(s, inp):
+                        u_nom, e, d = inp
+                        u = jnp.clip(u_nom + e, -1., 1.)
+                        s = s.replace(data=s.data.replace(
+                            qvel=s.data.qvel + d[nq:],
+                        ))
+                        s = env.step(s, u)
+                        return s, cost_fn(s)
+                    _, costs = jax.lax.scan(step, state, (U, eps_k, dn_k))
+                    return costs.sum()
 
-            G   = vmap(rollout)(eps, dn)
-            w   = jax.nn.softmax(-G / LAM)
-            U   = jnp.clip(U + jnp.einsum('k,kni->ni', w, eps), -1., 1.)
-            phi = 1. - (-jnp.sum(w * jnp.log(w + 1e-8))) / log_K
+                G   = vmap(rollout)(eps, dn)
+                w   = jax.nn.softmax(-G / LAM)
+                U   = jnp.clip(U + jnp.einsum('k,kni->ni', w, eps), -1., 1.)
+                phi = 1. - (-jnp.sum(w * jnp.log(w + 1e-8))) / log_K
 
-            # nu update — zero-effect when sigma_0=0 (vanilla / lf_mppi)
-            nu  = jnp.clip(nu + ETA_NU * (PHI_STAR - phi), -10., NU_MAX)
+                # nu update — zero-effect when sigma_0=0 (vanilla / lf_mppi)
+                nu  = jnp.clip(nu + ETA_NU * (PHI_STAR - phi), -10., NU_MAX)
 
-            state = env.step(state, U[0])
-            cost  = cost_fn(state)
-            U     = jnp.concatenate([U[1:], jnp.zeros((1, na))])
+                state = env.step(state, U[0])
+                cost  = cost_fn(state)
+                U     = jnp.concatenate([U[1:], jnp.zeros((1, na))])
 
-            jax.debug.callback(update_cb, jnp.array([cost]))
-            return (state, U, nu, key), (state.data.qpos, state.data.qvel, cost, phi)
+                return (state, U, nu, key), (state.data.qpos, state.data.qvel, cost, phi)
 
-        _, (qposes, qvels, costs, phis) = jax.lax.scan(
-            mpc_step, (state, U, nu, key), jnp.arange(T))
-        return qposes, qvels, costs, phis
+            return jax.lax.scan(mpc_step, carry, jnp.arange(steps))
+        return jax.jit(vmap(chunk_one, in_axes=(0, 0, 0)))
 
-    return jax.jit(vmap(episode, in_axes=(0, 0, 0)))
+    return jax.jit(vmap(init_one)), make_chunk
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -336,8 +304,32 @@ if __name__ == '__main__':
 
     # ── single compiled call covers all methods + seeds ───────────────────────
     print(f'\n[{env_name}] running {labels} ...')
-    run = make_run(env, cost_fn, T, n_methods)
-    qposes, qvels, costs, phis = run(keys_flat, sigma_0_flat, beta_flat)
+    init_fn, make_chunk = make_run(env, cost_fn, T, n_methods)
+    # the episode is run in chunks so that progress can be reported without
+    # any per-step host callback; the maths is identical to one long scan
+    n_chunks = next(n for n in (100, 50, 25, 20, 10, 5, 4, 2, 1) if T % n == 0)
+    CH       = T // n_chunks
+    carry    = init_fn(keys_flat)
+    run_chunk = make_chunk(CH)
+    compiled  = run_chunk.lower(carry, sigma_0_flat, beta_flat).compile()
+    print('COMPILED', flush=True)
+
+    t_run0 = time.time()
+    def _progress(i):
+        p = os.path.join(outdir, 'progress.json')
+        with open(p + '.tmp', 'w') as f:
+            json.dump(dict(chunk=i, n_chunks=n_chunks, step=i * CH, T=T,
+                           t0=t_run0, time=time.time()), f)
+        os.replace(p + '.tmp', p)
+    _progress(0)
+    outs = []
+    for i in range(n_chunks):
+        carry, o = compiled(carry, sigma_0_flat, beta_flat)
+        jax.block_until_ready(o)
+        outs.append(jax.tree_util.tree_map(np.asarray, o))
+        _progress(i + 1)
+    qposes, qvels, costs, phis = (np.concatenate([o[j] for o in outs], axis=1)
+                                  for j in range(4))
 
     # reshape → (n_methods, N_SEEDS, T, ...)
     qposes = np.array(qposes).reshape(n_methods, N_SEEDS, T, -1)
@@ -345,37 +337,40 @@ if __name__ == '__main__':
     costs  = np.array(costs) .reshape(n_methods, N_SEEDS, T)
     phis   = np.array(phis)  .reshape(n_methods, N_SEEDS, T)
 
-    # ── renderer ──────────────────────────────────────────────────────────────
-    mj_model = env.mj_model
-    mj_data  = mujoco.MjData(mj_model)
-    renderer = mujoco.Renderer(mj_model)
-    cam_ids  = list(range(mj_model.ncam)) if mj_model.ncam > 0 else [-1]
-
-    # ── save per method ───────────────────────────────────────────────────────
+    # ── save results first (rendering may fail without EGL) ──────────────────
     for i, label in enumerate(labels):
         c   = costs[i]                          # (N_SEEDS, T)
         sr  = (c.min(1) <= 0.).mean() * 100
         cum = c.sum(1)
         print(f'  [{label}]  sr={sr:5.1f}%  '
-              f'cum_cost={cum.mean():.1f}±{cum.std():.1f}')
-
+              f'cum_cost={cum.mean():.1f}±{cum.std():.1f}', flush=True)
         np.save(os.path.join(outdir, f'costs_{label}.npy'), c)
         np.save(os.path.join(outdir, f'phi_{label}.npy'),   phis[i])
+    open(os.path.join(outdir, 'DONE'), 'w').write('ok\n')
 
-        best = int(c.sum(1).argmin())
-        for cam_id in cam_ids:
-            frames = []
-            for t in range(T):
-                mj_data.qpos[:] = qposes[i, best, t]
-                mj_data.qvel[:] = qvels [i, best, t]
-                mujoco.mj_forward(mj_model, mj_data)
-                renderer.update_scene(mj_data, camera=cam_id)
-                frames.append(renderer.render())
-            cam_label = f'cam{cam_id}' if cam_id >= 0 else 'free'
-            mediapy.write_video(
-                os.path.join(outdir, f'video_{label}_{cam_label}.mp4'),
-                frames, fps=fps,
-            )
+    # ── videos of the best seed per method, at the end ────────────────────────
+    try:
+        mj_model = env.mj_model
+        mj_data  = mujoco.MjData(mj_model)
+        renderer = mujoco.Renderer(mj_model)
+        cam_ids  = list(range(mj_model.ncam)) if mj_model.ncam > 0 else [-1]
+        for i, label in enumerate(labels):
+            best = int(costs[i].sum(1).argmin())
+            for cam_id in cam_ids:
+                frames = []
+                for t in range(T):
+                    mj_data.qpos[:] = qposes[i, best, t]
+                    mj_data.qvel[:] = qvels [i, best, t]
+                    mujoco.mj_forward(mj_model, mj_data)
+                    renderer.update_scene(mj_data, camera=cam_id)
+                    frames.append(renderer.render())
+                cam_label = f'cam{cam_id}' if cam_id >= 0 else 'free'
+                mediapy.write_video(
+                    os.path.join(outdir, f'video_{label}_{cam_label}.mp4'),
+                    frames, fps=fps,
+                )
+        renderer.close()
+    except Exception as e:
+        print(f'[warn] video rendering failed: {e!r}', flush=True)
 
-    renderer.close()
     print(f'\nSaved → {outdir}/')

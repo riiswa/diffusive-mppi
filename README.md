@@ -45,3 +45,13 @@ Outputs are written to `figures/`, `results/`, and `logs/` depending on the scri
 - `mjp_mppi.py` — MuJoCo Playground and GCRL experiment runner.
 - `run_experiments.sh` — multi-environment batch runner.
 - `gcrl/` — custom goal-conditioned robotics/locomotion environments and assets.
+
+## Scripts added for the paper
+
+- `run_lowdim.sh` — low-dimensional experiments (benchmark, ψ* sensitivity, ψ(σ) curve, trajectories); `exp_full_state.py` — noise on all state coordinates. Noise enters the state passed to the dynamics (`step_fn(s + d, u)`, Eq. 3).
+- `mjp_budget.py`, `scripts/run_budget_sweep.sh`, `scripts/plot_budget.py` — planning-budget sweep on point-mass (`MPPI_K`, `MPPI_KEYSEED`).
+- `make_table.py` — main results table with paired tests (exact McNemar for success rate, Wilcoxon signed-rank for cost; Holm correction).
+- `scripts/compute_state_gpu_pre.py`, `scripts/plot_state_2x2_log.py` — Mountain Car success-probability maps (Figure 2).
+- `scripts/mc_grid.py`, `scripts/plot_mc_grid.py` — action noise vs state noise on Mountain Car (supplementary figure).
+- `scripts/plot_nu_highdim.py` — ν(t) reconstructed from the logged ψ of the high-dimensional runs.
+- `scripts/plot_schematic.py` — schematic of Figure 1 (an illustration, not experimental data).

@@ -32,12 +32,14 @@ def colored_noise_batch(key, K, N, beta):
 
 def make_mppi(env, K, LAM, phi_star=0.0, eta_nu=0.0, nu_max=5.0,
               use_noise=False, nu_init=0.0, frozen=False,
-              maxdiff_alpha=0.0, maxdiff_eps=1e-3):
+              maxdiff_alpha=0.0, maxdiff_eps=1e-3, adapt_action=False):
     """
     Build a jit/vmap-able episode function.
 
     Parameters
     ----------
+    adapt_action      : control for the ablation 'same feedback rule on the action noise':
+                        sigma_a = sigma_u * exp(nu), no state noise (use_noise should be False)
     use_noise         : inject state noise (sigma_0 baseline always active)
     nu_init           : initial (and fixed when phi_star=0) log noise multiplier
     frozen            : if True, nu is never updated (constant noise at sigma_0*exp(nu_init))
@@ -83,13 +85,15 @@ def make_mppi(env, K, LAM, phi_star=0.0, eta_nu=0.0, nu_max=5.0,
             # dynamics noise: active whenever use_noise=True
             sigma = sigma_0 * jnp.exp(nu) if use_noise_s else 0.
 
+            sigma_a = sigma_u * jnp.exp(nu) if adapt_action else sigma_u
+
             # action perturbations: lax.cond avoids executing the FFT at
             # runtime when beta_t==0, preventing cuFFT scratch-allocator
             # exhaustion across many back-to-back jit calls.
             eps = jax.lax.cond(
                 beta_t > 0.,
-                lambda: colored_noise_batch(kc, K, N, beta_t) * sigma_u,
-                lambda: random.normal(kc, (K, N)) * sigma_u,
+                lambda: colored_noise_batch(kc, K, N, beta_t) * sigma_a,
+                lambda: random.normal(kc, (K, N)) * sigma_a,
             )
 
             # state noise
@@ -99,7 +103,7 @@ def make_mppi(env, K, LAM, phi_star=0.0, eta_nu=0.0, nu_max=5.0,
                 def step(s, inp):
                     u_nom, e, d = inp
                     u  = jnp.clip(u_nom + e, -action_clip, action_clip)
-                    sn = step_fn(s, u) + d
+                    sn = step_fn(s + d, u)    # Eq. (3): noise enters the state passed to the dynamics
                     ac = jnp.where(use_ac,
                                    (LAM / (2. * sigma_u**2)) * jnp.sum(u_nom * e), 0.)
                     if use_md:

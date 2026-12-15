@@ -15,6 +15,7 @@ import jax.numpy as jnp
 from jax import vmap, random
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams.update({'pdf.fonttype': 42, 'ps.fonttype': 42})
 
 from envs import ENVS
 from planning import make_mppi, metrics
@@ -70,6 +71,18 @@ for name, env in ENVS.items():
           f'sr={m["success_rate"]*100:5.1f}%  '
           f'cum={m["cum_cost_mean"]:.1f}±{m["cum_cost_std"]:.1f}')
 
+# ── run vanilla MPPI (no state noise) for reference ───────────────────────────
+
+jax.clear_caches()
+results_van = {}
+for name, env in ENVS.items():
+    T  = int(env['max_steps'])
+    fn = jax.jit(vmap(make_mppi(env, K, LAM, use_noise=False), in_axes=(0, None)))
+    _, costs, _, _ = fn(keys, jnp.zeros(T))
+    m = metrics(np.array(costs))
+    results_van[name] = m
+    print(f'  vanilla   {name:18s}  sr={m["success_rate"]*100:5.1f}%  cum={m["cum_cost_mean"]:.1f}±{m["cum_cost_std"]:.1f}')
+
 # ── plot ──────────────────────────────────────────────────────────────────────
 
 env_names = list(ENVS.keys())
@@ -82,11 +95,12 @@ def bar_plot(metric_key, ylabel, fname, ylim=None):
     fig, axes = plt.subplots(1, n_envs, figsize=(2.25*n_envs, 2.5), sharey=True)
     if n_envs == 1: axes = [axes]
     # x positions: PHI_STARS bars + 1 constant bar at the end
-    x_all    = np.arange(len(PHI_STARS) + 1)
+    x_all    = np.arange(len(PHI_STARS) + 2)
     x_phi    = x_all[:len(PHI_STARS)]
-    x_const  = x_all[-1]
-    lbl_all  = labels + ['cnst']
-    colors_all = list(COLORS) + ['black']
+    x_const  = x_all[-2]
+    x_van    = x_all[-1]
+    lbl_all  = labels + ['const.', 'MPPI']
+    colors_all = list(COLORS) + ['black', 'gray']
     for ax, name in zip(axes, env_names):
         vals = [results[name][ps][metric_key] for ps in PHI_STARS]
         errs = [results[name][ps]['cum_cost_std'] for ps in PHI_STARS] \
@@ -102,6 +116,10 @@ def bar_plot(metric_key, ylabel, fname, ylim=None):
         if metric_key == 'success_rate': ref *= 100
         ax.bar(x_const, ref, color='black', alpha=0.85,
                yerr=rerr, error_kw=dict(lw=1., capsize=2.))
+        vref = results_van[name][metric_key]
+        verr = results_van[name]['cum_cost_std'] if metric_key == 'cum_cost_mean' else 0.
+        if metric_key == 'success_rate': vref *= 100
+        ax.bar(x_van, vref, color='gray', alpha=0.85, yerr=verr, error_kw=dict(lw=1., capsize=2.))
         ax.set_xticks(x_all)
         ax.set_xticklabels(lbl_all, rotation=45, ha='right', fontsize=12)
         ax.set_xlabel(r'$\psi^*$', fontsize=14)

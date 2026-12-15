@@ -1,5 +1,6 @@
 jax
 numpy
 matplotlib
-mujoco-playground
+playground
 mediapy
+scipy

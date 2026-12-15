@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from jax import vmap, random
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams.update({'pdf.fonttype': 42, 'ps.fonttype': 42})
 from envs import ENVS
 
 # ── config ────────────────────────────────────────────────────────────────────
@@ -28,8 +29,7 @@ def rollout(key, sigma):
     noise   = random.normal(kd, (T,)) * (sigma * state_range[1])
     def step(s, inp):
         u, d = inp
-        sn = step_fn(s, u)
-        sn = sn.at[1].add(d)
+        sn = step_fn(s.at[1].add(d), u)
         return sn, sn
     _, traj = jax.lax.scan(step, init_state, (actions, noise))
     return traj  # (T, 2)

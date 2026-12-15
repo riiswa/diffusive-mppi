@@ -11,6 +11,7 @@ import jax.numpy as jnp
 from jax import vmap, random
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams.update({'pdf.fonttype': 42, 'ps.fonttype': 42})
 
 from envs import ENVS
 
@@ -43,7 +44,8 @@ def make_psi_fn(env, K):
             def step(s, inp):
                 u_nom, e, d = inp
                 u  = jnp.clip(u_nom + e, -action_clip, action_clip)
-                return step_fn(s, u) + d, cost_fn(step_fn(s, u) + d)
+                sn = step_fn(s + d, u)
+                return sn, cost_fn(sn)
             _, costs = jax.lax.scan(step, init_state, (U, eps_k, dn_k))
             return costs.sum()
 
